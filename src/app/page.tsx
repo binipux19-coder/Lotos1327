@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   calculateCurrentWeek,
   calculateDueDate,
@@ -11,7 +11,149 @@ import {
   formatDate,
   medicalReminders,
   vitamins,
+  symptomsList,
+  moodOptions,
+  DailyMoodEntry,
+  MoodLevel,
+  mozRecommendations,
+  MOZRecommendation,
 } from "@/lib/pregnancyData";
+
+import MozTab from "@/components/MozTab";
+
+// ─── PDF Generation ─────────────────────────────────────────────────────────────────
+
+async function generatePDFReport(user: User, userData: UserData, currentWeek: number): Promise<void> {
+  // Dynamic import для уникнення SSR проблем
+  const jsPDFModule = await import("jspdf");
+  const jsPDF = jsPDFModule.default;
+
+  const doc = new jsPDF();
+  const pageWidth = doc.internal.pageSize.getWidth();
+  let y = 20;
+
+  // Header
+  doc.setFontSize(20);
+  doc.setTextColor(219, 39, 119); // pink-500
+  doc.text("Медичний звіт вагітності", pageWidth / 2, y, { align: "center" });
+  y += 15;
+
+  doc.setFontSize(12);
+  doc.setTextColor(100);
+  doc.text(`Ім'я: ${user.name}`, 20, y);
+  y += 8;
+  doc.text(`Email: ${user.email}`, 20, y);
+  y += 8;
+  doc.text(`Дата створення: ${new Date().toLocaleDateString('uk-UA')}`, 20, y);
+  y += 15;
+
+  // Pregnancy Info
+  doc.setFontSize(14);
+  doc.setTextColor(0);
+  doc.text("Інформація про вагітність", 20, y);
+  y += 10;
+
+  doc.setFontSize(11);
+  doc.setTextColor(60);
+  if (userData.lmpDate) {
+    doc.text(`Тиждень вагітності: ${currentWeek}`, 20, y);
+    y += 7;
+    doc.text(`Дата останньої менструації: ${userData.lmpDate}`, 20, y);
+    y += 7;
+    const dueDate = calculateDueDate(userData.lmpDate);
+    doc.text(`Очікувана дата пологів: ${formatDate(dueDate)}`, 20, y);
+    y += 7;
+    doc.text(`Днів до пологів: ${getDaysUntilDue(userData.lmpDate)}`, 20, y);
+    y += 10;
+  }
+
+  // Mood Summary
+  if (userData.moodEntries && userData.moodEntries.length > 0) {
+    doc.setFontSize(14);
+    doc.setTextColor(0);
+    doc.text("Історія настрою", 20, y);
+    y += 10;
+
+    doc.setFontSize(10);
+    doc.setTextColor(60);
+    const recentMoods = userData.moodEntries.slice(-10);
+    recentMoods.forEach(entry => {
+      const moodLabel = moodOptions.find(m => m.level === entry.mood)?.label || entry.mood;
+      doc.text(`${entry.date}: ${moodLabel} (енергія: ${entry.energyLevel}/5)`, 20, y);
+      y += 6;
+      if (entry.symptoms.length > 0) {
+        doc.text(`  Симптоми: ${entry.symptoms.join(', ')}`, 20, y);
+        y += 6;
+      }
+      if (entry.notes) {
+        doc.text(`  Нотатки: ${entry.notes.substring(0, 50)}...`, 20, y);
+        y += 6;
+      }
+    });
+    y += 5;
+  }
+
+  // Kick Sessions
+  if (userData.kickSessions && userData.kickSessions.length > 0) {
+    doc.setFontSize(14);
+    doc.setTextColor(0);
+    doc.text("Спостереження за рухами плода", 20, y);
+    y += 10;
+
+    doc.setFontSize(10);
+    doc.setTextColor(60);
+    const recentKicks = userData.kickSessions.slice(-5);
+    recentKicks.forEach(session => {
+      doc.text(`${session.date}: ${session.kicks} рухів за ${session.duration} хв`, 20, y);
+      y += 6;
+    });
+    y += 5;
+  }
+
+  // Checklist Progress
+  if (userData.checklist && userData.checklist.length > 0) {
+    const checked = userData.checklist.filter(i => i.checked).length;
+    doc.setFontSize(14);
+    doc.setTextColor(0);
+    doc.text("Готовність до пологів", 20, y);
+    y += 10;
+
+    doc.setFontSize(10);
+    doc.setTextColor(60);
+    doc.text(`Виконано: ${checked} / ${userData.checklist.length} (${Math.round((checked/userData.checklist.length)*100)}%)`, 20, y);
+    y += 10;
+  }
+
+  // Footer
+  doc.setFontSize(9);
+  doc.setTextColor(150);
+  doc.text("Згенеровано додатком МамаТрекер", pageWidth / 2, 280, { align: "center" });
+
+  // Save
+  doc.save(`mama-tracker-report-${new Date().toISOString().split('T')[0]}.pdf`);
+}
+
+// ─── Browser Notifications ────────────────────────────────────────────────────────
+
+function requestNotificationPermission(): Promise<NotificationPermission> {
+  if (!("Notification" in window)) {
+    console.log("This browser does not support notifications");
+    return Promise.resolve("denied");
+  }
+  return Notification.requestPermission();
+}
+
+function scheduleNotification(title: string, body: string, delayMs: number): void {
+  if (Notification.permission === "granted") {
+    setTimeout(() => {
+      new Notification(title, {
+        body,
+        icon: "/favicon.ico",
+        badge: "/favicon.ico",
+      });
+    }, delayMs);
+  }
+}
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -31,6 +173,15 @@ interface UserData {
   postpartumLog: PostpartumEntry[];
   photos: string[];
   customReminders: CustomReminder[];
+  moodEntries: DailyMoodEntry[];
+  notificationSettings: NotificationSettings;
+}
+
+interface NotificationSettings {
+  enabled: boolean;
+  dailyReminder: boolean;
+  dailyReminderTime: string;
+  kickReminder: boolean;
 }
 
 interface KickSession {
@@ -339,7 +490,7 @@ function SetupScreen({ user, onSetup }: { user: User; onSetup: (data: Partial<Us
 
 // ─── Main App ─────────────────────────────────────────────────────────────────
 
-type Tab = "home" | "calendar" | "kicks" | "checklist" | "postpartum" | "premium";
+type Tab = "home" | "calendar" | "kicks" | "checklist" | "postpartum" | "mood" | "moz" | "premium";
 
 function loadInitialState(): { user: User | null; userData: UserData | null } {
   if (typeof window === "undefined") return { user: null, userData: null };
@@ -380,6 +531,13 @@ export default function App() {
       postpartumLog: [],
       photos: [],
       customReminders: [],
+      moodEntries: [],
+      notificationSettings: {
+        enabled: false,
+        dailyReminder: false,
+        dailyReminderTime: "09:00",
+        kickReminder: true,
+      },
     };
     saveUserData(newData);
   };
@@ -403,8 +561,9 @@ export default function App() {
     { id: "home", emoji: "🏠", label: "Головна" },
     { id: "calendar", emoji: "📅", label: "Календар" },
     { id: "kicks", emoji: "👣", label: "Рухи" },
-    { id: "checklist", emoji: "✅", label: "Список" },
-    { id: userData.mode === "postpartum" ? "postpartum" : "premium", emoji: userData.mode === "postpartum" ? "👶" : "⭐", label: userData.mode === "postpartum" ? "Після пологів" : "Преміум" },
+    { id: "mood", emoji: "💭", label: "Самопочуття" },
+    { id: "moz", emoji: "🏥", label: "МОЗ" },
+    { id: userData.mode === "postpartum" ? "postpartum" : "checklist", emoji: userData.mode === "postpartum" ? "👶" : "✅", label: userData.mode === "postpartum" ? "Після пологів" : "Список" },
   ];
 
   return (
@@ -464,6 +623,12 @@ export default function App() {
         )}
         {activeTab === "postpartum" && (
           <PostpartumTab userData={userData} onSave={saveUserData} />
+        )}
+        {activeTab === "mood" && (
+          <MoodTab userData={userData} onSave={saveUserData} />
+        )}
+        {activeTab === "moz" && (
+          <MozTab user={user} userData={userData} currentWeek={currentWeek} onSave={saveUserData} />
         )}
         {activeTab === "premium" && (
           <PremiumTab user={user} onUpgrade={() => {
@@ -1342,6 +1507,294 @@ async function generateReport(userData) {
           🔒 Безпечна оплата · Дані захищені
         </p>
       </div>
+    </div>
+  );
+}
+
+// ─── Mood & Symptoms Tab ─────────────────────────────────────────────────────────
+
+function MoodTab({
+  userData,
+  onSave,
+}: {
+  userData: UserData;
+  onSave: (data: UserData) => void;
+}) {
+  const [showAddMood, setShowAddMood] = useState(false);
+  const [selectedMood, setSelectedMood] = useState<MoodLevel | null>(null);
+  const [energyLevel, setEnergyLevel] = useState(3);
+  const [selectedSymptoms, setSelectedSymptoms] = useState<string[]>([]);
+  const [notes, setNotes] = useState("");
+  const [weight, setWeight] = useState("");
+  const [bloodPressure, setBloodPressure] = useState("");
+  const [filterDate, setFilterDate] = useState<string | null>(null);
+
+  const today = new Date().toISOString().split('T')[0];
+  const todayEntry = userData.moodEntries?.find(e => e.date === today);
+
+  const toggleSymptom = (symptomId: string) => {
+    setSelectedSymptoms(prev =>
+      prev.includes(symptomId)
+        ? prev.filter(id => id !== symptomId)
+        : [...prev, symptomId]
+    );
+  };
+
+  const saveMoodEntry = () => {
+    if (!selectedMood) return;
+
+    const entry: DailyMoodEntry = {
+      id: Date.now().toString(),
+      date: today,
+      mood: selectedMood,
+      moodEmoji: moodOptions.find(m => m.level === selectedMood)?.emoji || "😐",
+      energyLevel,
+      symptoms: selectedSymptoms,
+      notes,
+      weight: weight ? parseFloat(weight) : undefined,
+      bloodPressure: bloodPressure || undefined,
+    };
+
+    const existingEntries = userData.moodEntries || [];
+    const filteredEntries = existingEntries.filter(e => e.date !== today);
+    
+    onSave({
+      ...userData,
+      moodEntries: [entry, ...filteredEntries],
+    });
+
+    setShowAddMood(false);
+    setSelectedMood(null);
+    setEnergyLevel(3);
+    setSelectedSymptoms([]);
+    setNotes("");
+    setWeight("");
+    setBloodPressure("");
+  };
+
+  const filteredEntries = filterDate
+    ? userData.moodEntries?.filter(e => e.date === filterDate) || []
+    : userData.moodEntries || [];
+
+  const symptomCategories = [
+    { id: 'physical', label: 'Фізичні', emoji: '💪' },
+    { id: 'emotional', label: 'Емоційні', emoji: '💭' },
+    { id: 'digestion', label: 'Травлення', emoji: '🍽️' },
+    { id: 'skin', label: 'Шкіра', emoji: '✨' },
+    { id: 'sleep', label: 'Сон', emoji: '😴' },
+  ];
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between">
+        <h2 className="text-xl font-bold text-gray-800">💭 Самопочуття</h2>
+        <button
+          onClick={() => setShowAddMood(true)}
+          className="btn-primary text-sm py-2 px-4"
+          disabled={!!todayEntry}
+        >
+          {todayEntry ? "Сьогодні ✓" : "+ Додати"}
+        </button>
+      </div>
+
+      {/* Today's Entry */}
+      {todayEntry && (
+        <div className="card-soft p-4 bg-gradient-to-r from-pink-50 to-purple-50 border-pink-200">
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-sm font-semibold text-gray-600">Сьогодні</span>
+            <span className="text-2xl">{todayEntry.moodEmoji}</span>
+          </div>
+          <div className="flex gap-4 text-sm">
+            <div>
+              <span className="text-gray-500">Настрій:</span>
+              <span className="ml-2 font-semibold">{moodOptions.find(m => m.level === todayEntry.mood)?.label}</span>
+            </div>
+            <div>
+              <span className="text-gray-500">Енергія:</span>
+              <span className="ml-2 font-semibold">{todayEntry.energyLevel}/5</span>
+            </div>
+          </div>
+          {todayEntry.symptoms.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1">
+              {todayEntry.symptoms.map(sid => {
+                const sym = symptomsList.find(s => s.id === sid);
+                return sym ? (
+                  <span key={sid} className="text-xs bg-white px-2 py-1 rounded-full">
+                    {sym.emoji} {sym.name}
+                  </span>
+                ) : null;
+              })}
+            </div>
+          )}
+          {todayEntry.notes && (
+            <p className="mt-2 text-sm text-gray-600 italic">&quot;{todayEntry.notes}&quot;</p>
+          )}
+        </div>
+      )}
+
+      {/* History */}
+      <div className="card-soft p-4">
+        <h3 className="font-bold text-gray-800 mb-3">📊 Історія</h3>
+        
+        {filteredEntries.length === 0 ? (
+          <p className="text-sm text-gray-400 text-center py-4">
+            Поки що немає записів. Додайте свій перший запис!
+          </p>
+        ) : (
+          <div className="space-y-3">
+            {filteredEntries.slice(0, 10).map(entry => (
+              <div key={entry.id} className="border-b border-gray-100 pb-3 last:border-0">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xl">{entry.moodEmoji}</span>
+                    <div>
+                      <p className="font-semibold text-sm text-gray-800">
+                        {moodOptions.find(m => m.level === entry.mood)?.label}
+                      </p>
+                      <p className="text-xs text-gray-400">{entry.date}</p>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-xs text-gray-500">⚡ {entry.energyLevel}/5</p>
+                  </div>
+                </div>
+                {entry.symptoms.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    {entry.symptoms.map(sid => {
+                      const sym = symptomsList.find(s => s.id === sid);
+                      return sym ? (
+                        <span key={sid} className="text-xs bg-gray-100 px-2 py-0.5 rounded-full">
+                          {sym.emoji}
+                        </span>
+                      ) : null;
+                    })}
+                  </div>
+                )}
+                {entry.notes && (
+                  <p className="mt-1 text-xs text-gray-500 italic truncate">{entry.notes}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Add Mood Modal */}
+      {showAddMood && (
+        <div className="modal-overlay" onClick={() => setShowAddMood(false)}>
+          <div className="modal-content" onClick={e => e.stopPropagation()}>
+            <h3 className="text-lg font-bold text-gray-800 mb-4">💭 Як ви себе почуваєте?</h3>
+            
+            {/* Mood Selection */}
+            <div className="grid grid-cols-5 gap-2 mb-4">
+              {moodOptions.map(option => (
+                <button
+                  key={option.level}
+                  onClick={() => setSelectedMood(option.level)}
+                  className={`p-3 rounded-xl text-center transition-all ${
+                    selectedMood === option.level
+                      ? option.color + " ring-2 ring-offset-2 ring-pink-300"
+                      : "bg-gray-100 text-gray-600"
+                  }`}
+                >
+                  <div className="text-2xl mb-1">{option.emoji}</div>
+                  <div className="text-xs font-medium">{option.label}</div>
+                </button>
+              ))}
+            </div>
+
+            {/* Energy Level */}
+            <div className="mb-4">
+              <label className="block text-sm font-medium text-gray-700 mb-2">
+                ⚡ Рівень енергії: {energyLevel}/5
+              </label>
+              <input
+                type="range"
+                min="1"
+                max="5"
+                value={energyLevel}
+                onChange={e => setEnergyLevel(parseInt(e.target.value))}
+                className="w-full accent-pink-500"
+              />
+              <div className="flex justify-between text-xs text-gray-400 mt-1">
+                <span>Втомлена</span>
+                <span>Енергійна</span>
+              </div>
+            </div>
+
+            {/* Symptoms */}
+            <div className="mb-4">
+              <label className="block text-sm font-medium text-gray-700 mb-2">
+                🤒 Симптоми
+              </label>
+              {symptomCategories.map(cat => (
+                <div key={cat.id} className="mb-3">
+                  <p className="text-xs text-gray-500 mb-1">{cat.emoji} {cat.label}</p>
+                  <div className="flex flex-wrap gap-1">
+                    {symptomsList
+                      .filter(s => s.category === cat.id)
+                      .map(sym => (
+                        <button
+                          key={sym.id}
+                          onClick={() => toggleSymptom(sym.id)}
+                          className={`text-xs px-2 py-1 rounded-full transition-all ${
+                            selectedSymptoms.includes(sym.id)
+                              ? "bg-pink-500 text-white"
+                              : "bg-gray-100 text-gray-600"
+                          }`}
+                        >
+                          {sym.emoji} {sym.name}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Additional */}
+            <div className="space-y-3 mb-4">
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">📝 Нотатки</label>
+                <textarea
+                  value={notes}
+                  onChange={e => setNotes(e.target.value)}
+                  placeholder="Як ви себе почуваєте?"
+                  className="w-full p-3 border-2 border-purple-100 rounded-xl outline-none focus:border-pink-400 resize-none"
+                  rows={2}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">⚖️ Вага (кг)</label>
+                  <input
+                    type="number"
+                    value={weight}
+                    onChange={e => setWeight(e.target.value)}
+                    placeholder="0.0"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">💓 Тиск</label>
+                  <input
+                    type="text"
+                    value={bloodPressure}
+                    onChange={e => setBloodPressure(e.target.value)}
+                    placeholder="120/80"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <button
+              onClick={saveMoodEntry}
+              disabled={!selectedMood}
+              className="btn-primary w-full disabled:opacity-50"
+            >
+              Зберегти 💾
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
